@@ -1,50 +1,73 @@
 name: run CEF_Scraper.py
 
+# CEF Connect shows the prior session's complete NAVs from about 7 AM ET until
+# its evening rollover (~7 PM ET). GitHub can start scheduled runs hours late,
+# so the job runs several times in that window. CEF_Scraper.py is idempotent:
+# it saves each trading session once, after NAVs are published, and skips
+# holidays on the NYSE calendar.
+# All cron times are UTC and avoid the top of the hour (GitHub's busiest time).
 on:
   workflow_dispatch:
+    inputs:
+      final:
+        description: "Final check: fail if the previous trading session is still missing"
+        type: boolean
+        default: false
   schedule:
-    - cron: '13 13 * * 1-5' # At 13:00 UTC (7:00 AM MST) on every day-of-week from Monday through Friday
+    - cron: '17 13 * * 1-5'  # ~8-9 AM ET
+    - cron: '43 15 * * 1-5'  # ~10-11 AM ET
+    - cron: '29 18 * * 1-5'  # ~1-2 PM ET
+    - cron: '11 21 * * 1-5'  # ~4-5 PM ET - final run: alerts if the prior session was not captured
+    - cron: '37 14 * * 6'    # Saturday safety net for Friday's data
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cef-scraper
+  cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: ubuntu-22.04
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true #Opt in to Node.js 24
+  scrape:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - name: Checkout Repository Content
-        uses: actions/checkout@v7 # checkout the repository content to github runner
-        with:
-          fetch-depth: 0
-
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.9' # install the python version needed
-          
-      - name: Install Python Packages
+          python-version: '3.13'
+          cache: pip
+
+      - name: Install Python packages
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-      
-      - name: Configure Git User # added on 6-30-2025
-        run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
 
-      - name: Pull remote changes (rebase)
-        run: git pull --rebase origin main # integrate any new commits from main
-        
-      - name: Execute Python Script # run CEF_Scraper.py
+      - name: Capture daily pricing
+        id: scrape
+        env:
+          FINAL_RUN: ${{ github.event.schedule == '11 21 * * 1-5' || inputs.final == true }}
         run: python CEF_Scraper.py
-   
-      - name: Commit Files to Repository
+
+      - name: Commit and push new data
+        if: ${{ !cancelled() && steps.scrape.outputs.saved == 'true' }}  # also commits a best-available save on a failing final run
+        env:
+          DATA_DATE: ${{ steps.scrape.outputs.data_date }}
         run: |
-          git add -A
-          git diff-index --quiet HEAD || (git commit -a -m "updated" --allow-empty)
-          
-      - name: Push Changes
-        uses: ad-m/github-push-action@v1.3.0
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          branch: main 
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A Daily_Pricing Raw_JSON
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Daily pricing ${DATA_DATE}"
+          for attempt in 1 2 3 4; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            echo "Push attempt ${attempt} failed; retrying"
+            sleep $((attempt * 15))
+          done
+          exit 1
